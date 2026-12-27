@@ -219,6 +219,16 @@ pub fn parse_event(pkt: &[u8]) -> Vec<AdvReport> {
     }
 }
 
+/// Read a device address from an HCI event, which carries it lowest byte first.
+///
+/// The highest byte says which kind of random address it is, so the order
+/// matters for more than display.
+fn address_from_hci(b: &[u8]) -> Option<MacAddr> {
+    let mut a: [u8; 6] = b.get(..6)?.try_into().ok()?;
+    a.reverse();
+    Some(MacAddr(a))
+}
+
 /// LE Advertising Report (Core Spec Vol 4, Part E, 7.7.65.2).
 ///
 /// The specification describes the parameters as parallel arrays. This reads
@@ -238,7 +248,7 @@ fn parse_legacy_reports(mut body: &[u8]) -> Vec<AdvReport> {
         }
         let event_type = body[0];
         let address_type = body[1];
-        let Some(address) = MacAddr::from_slice(&body[2..8]) else {
+        let Some(address) = address_from_hci(&body[2..8]) else {
             break;
         };
         let data_len = body[8] as usize;
@@ -283,7 +293,7 @@ fn parse_extended_reports(mut body: &[u8]) -> Vec<AdvReport> {
         }
         let event_type = u16::from_le_bytes([body[0], body[1]]);
         let address_type = body[2];
-        let Some(address) = MacAddr::from_slice(&body[3..9]) else {
+        let Some(address) = address_from_hci(&body[3..9]) else {
             break;
         };
         // Event_Type(2) Address_Type(1) Address(6) Primary_PHY(1) Secondary_PHY(1)
@@ -487,10 +497,16 @@ mod tests {
         v
     }
 
+    /// A device address as an HCI event carries it: lowest byte first.
+    fn on_the_wire(mut addr: [u8; 6]) -> [u8; 6] {
+        addr.reverse();
+        addr
+    }
+
     /// Wrap advertising data in a complete HCI LE Advertising Report event.
     fn event(addr_type: u8, addr: [u8; 6], data: &[u8], rssi: i8) -> Vec<u8> {
         let mut params = vec![SUBEVT_LE_ADVERTISING_REPORT, 0x01, 0x00, addr_type];
-        params.extend_from_slice(&addr);
+        params.extend_from_slice(&on_the_wire(addr));
         params.push(data.len() as u8);
         params.extend_from_slice(data);
         params.push(rssi as u8);
@@ -519,6 +535,25 @@ mod tests {
         // A resolvable private address must be classified as such.
         assert_eq!(
             MacKind::classify_ble(&r.address, r.address_type),
+            MacKind::BleResolvablePrivate
+        );
+    }
+
+    #[test]
+    fn addresses_are_read_lowest_byte_first() {
+        // A whole event written out byte by byte, so that this does not depend
+        // on the helpers above. The address is at offset 7.
+        let pkt = [
+            0x04, 0x3e, 0x1a, 0x02, 0x01, 0x00, 0x01, 0x05, 0x04, 0x03, 0x02, 0x01, 0x40, 0x0e,
+            0x02, 0x01, 0x1a, 0x0a, 0xff, 0x4c, 0x00, 0x10, 0x05, 0x1b, 0x11, 0x22, 0x33, 0x44,
+            0xc9,
+        ];
+        let reports = parse_event(&pkt);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].address.to_string(), "40:01:02:03:04:05");
+        assert_eq!(reports[0].rssi, Some(-55));
+        assert_eq!(
+            MacKind::classify_ble(&reports[0].address, reports[0].address_type),
             MacKind::BleResolvablePrivate
         );
     }
@@ -594,7 +629,7 @@ mod tests {
         // Event type bits: 0 connectable, 1 scannable, 3 scan response, 4 legacy.
         params.extend_from_slice(&0x001bu16.to_le_bytes());
         params.push(0x01); // address type: random
-        params.extend_from_slice(&[0xc0, 1, 2, 3, 4, 5]); // static random address
+        params.extend_from_slice(&on_the_wire([0xc0, 1, 2, 3, 4, 5])); // static random
         params.extend_from_slice(&[0x01, 0x00, 0x00]); // primary/secondary phy, sid
         params.push((-20i8) as u8); // tx power
         params.push((-60i8) as u8); // rssi
@@ -609,6 +644,7 @@ mod tests {
 
         let reports = parse_event(&pkt);
         assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].address.to_string(), "c0:01:02:03:04:05");
         assert_eq!(reports[0].rssi, Some(-60));
         assert_eq!(reports[0].evidence.company_id, Some(0x0075));
         assert_eq!(reports[0].evidence.tx_power, Some(-20));
