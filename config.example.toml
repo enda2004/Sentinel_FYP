@@ -54,8 +54,8 @@ scan_silence_secs = 60
 [privacy]
 
 # Retention windows, in days. Each must be at least 1: 0 does not mean "no
-# limit". An enrolled device's record and the ground-truth log have no window,
-# and are kept until deleted.
+# limit". An enrolled device's record, the ground-truth log and labelled
+# sessions have no window, and are kept until deleted.
 #
 # Storage limitation, GDPR Art. 5(1)(e): the more identifying the data, the
 # shorter it is to be kept. Raw sightings, and the history of which addresses

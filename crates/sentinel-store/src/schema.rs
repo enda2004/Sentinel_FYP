@@ -9,8 +9,10 @@ use anyhow::{Context, Result};
 use postgres::Client;
 
 /// `(version, name, sql)`, in order.
-const MIGRATIONS: &[(i32, &str, &str)] =
-    &[(1, "initial", include_str!("../migrations/0001_initial.sql"))];
+const MIGRATIONS: &[(i32, &str, &str)] = &[
+    (1, "initial", include_str!("../migrations/0001_initial.sql")),
+    (2, "identity_labels", include_str!("../migrations/0002_identity_labels.sql")),
+];
 
 /// Arbitrary but fixed: serialises migration between two programs that open
 /// the database at the same moment, so neither sees a half-built schema.

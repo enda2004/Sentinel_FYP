@@ -80,8 +80,8 @@ impl Store {
     /// it goes on the sightings' window; alerts, acknowledged or not, on the
     /// presence history's. A window shorter than a day is taken as one day.
     ///
-    /// An enrolled device's record and the ground-truth log have no window: they
-    /// are kept until somebody deletes them.
+    /// An enrolled device's record, the ground-truth log and labelled sessions
+    /// have no window: they are kept until somebody deletes them.
     pub fn prune(
         &self,
         observations_days: i64,

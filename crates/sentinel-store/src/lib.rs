@@ -13,11 +13,13 @@
 //! Split by concern: [`devices`](crate::devices) (sightings and the device
 //! table), [`people`](crate::people) (persons, enrolment, presence, ground
 //! truth), [`alerts`](crate::alerts), [`privacy`](crate::privacy) (retention
-//! and erasure), [`stats`](crate::stats) (research queries) and
+//! and erasure), [`stats`](crate::stats) (research queries),
+//! [`labels`](crate::labels) (labelled sessions) and
 //! [`schema`](crate::schema) (migrations).
 
 mod alerts;
 mod devices;
+mod labels;
 mod people;
 mod privacy;
 mod schema;
@@ -36,6 +38,7 @@ use tracing::{info, warn};
 
 pub use alerts::AlertRow;
 pub use devices::{radio_from_str, DeviceRow, DeviceUpsert, ProbeAddress, ProbeSsid};
+pub use labels::{IdentityLabel, LabelledObservation, SessionKind};
 pub use people::{PersonDevice, PersonRow, PresenceEventRow};
 pub use privacy::{Erasure, Pruned, ERASED_DETAIL, PRUNED_DETAIL};
 pub use stats::RotationStat;
