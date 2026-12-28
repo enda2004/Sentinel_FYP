@@ -2,7 +2,11 @@
 //!
 //! A session says "between these times, this one known device was alone next
 //! to the antenna", so the strong sightings inside it can be attributed to
-//! that device. Grading fingerprints from these sessions will build on this.
+//! that device. Grading fingerprints from these sessions, and timing how long
+//! an unenrolled device takes to be flagged, will build on this.
+//!
+//! An *intruder* session is the same thing for a device that is deliberately
+//! not enrolled, standing in for a stranger.
 //!
 //! A session holds the device name that was typed in and is not linked to a
 //! person, so erasing a person does not remove it.
@@ -18,6 +22,8 @@ use crate::{pg_text, Store};
 pub enum SessionKind {
     /// One of your own devices.
     Device,
+    /// An unenrolled device standing in for a stranger (a staged test).
+    Intruder,
     /// A control period: none of the labelled devices present.
     Background,
 }
@@ -28,6 +34,8 @@ pub struct IdentityLabel {
     pub device: String,
     /// A control period: none of the labelled devices present.
     pub background: bool,
+    /// A staged intruder test: the device is deliberately not enrolled.
+    pub intruder: bool,
     pub start: DateTime<Utc>,
     /// `None` while the session is still open.
     pub end: Option<DateTime<Utc>>,
@@ -63,11 +71,12 @@ impl Store {
         }
         let note = note.map(|n| pg_text(n).into_owned());
         let background = kind == SessionKind::Background;
+        let intruder = kind == SessionKind::Intruder;
         self.db(|c| {
             Ok(c.query_one(
-                "INSERT INTO identity_labels (device, background, ts_start, ts_end, min_rssi, note)
-                 VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
-                &[&device, &background, &start, &end, &min_rssi, &note],
+                "INSERT INTO identity_labels (device, background, intruder, ts_start, ts_end, min_rssi, note)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id",
+                &[&device, &background, &intruder, &start, &end, &min_rssi, &note],
             )?
             .get(0))
         })
@@ -106,7 +115,7 @@ impl Store {
     pub fn identity_labels(&self, since: DateTime<Utc>) -> Result<Vec<IdentityLabel>> {
         self.db(|c| {
             Ok(c.query(
-                "SELECT id, device, background, ts_start, ts_end, min_rssi, note
+                "SELECT id, device, background, ts_start, ts_end, min_rssi, note, intruder
                    FROM identity_labels WHERE ts_start >= $1 ORDER BY ts_start, id",
                 &[&since],
             )?
@@ -159,7 +168,7 @@ impl Store {
 
     fn query_labels(&self, filter: &str) -> Result<Vec<IdentityLabel>> {
         let sql = format!(
-            "SELECT id, device, background, ts_start, ts_end, min_rssi, note
+            "SELECT id, device, background, ts_start, ts_end, min_rssi, note, intruder
                FROM identity_labels {filter} ORDER BY ts_start, id"
         );
         self.db(|c| Ok(c.query(&sql, &[])?.iter().map(label_from_row).collect()))
@@ -175,6 +184,7 @@ fn label_from_row(r: &postgres::Row) -> IdentityLabel {
         end: r.get(4),
         min_rssi: r.get(5),
         note: r.get(6),
+        intruder: r.get(7),
     }
 }
 
@@ -250,5 +260,30 @@ mod tests {
         assert!(s.close_identity_labels(t0).is_err(), "a zero-length session is refused");
         assert_eq!(s.open_identity_labels().unwrap().len(), 1, "and leaves it open");
         assert!(s.delete_identity_label(9_999_999).is_ok_and(|gone| !gone));
+    }
+
+    /// The kind round-trips into the two columns, and a session cannot be both
+    /// a staged intruder and a control period (the table refuses it).
+    #[test]
+    fn intruder_and_background_sessions_are_stored_as_such() {
+        let s = store();
+        let t0 = now();
+        let end = Some(t0 + Duration::minutes(10));
+        s.add_identity_label("spare phone", SessionKind::Intruder, t0, end, -45, None).unwrap();
+        s.add_identity_label("background", SessionKind::Background, t0 + Duration::hours(1), None, -45, None)
+            .unwrap();
+        let listed = s.identity_labels(t0 - Duration::days(1)).unwrap();
+        assert_eq!(
+            listed.iter().map(|l| (l.intruder, l.background)).collect::<Vec<_>>(),
+            [(true, false), (false, true)]
+        );
+        let both = s.db(|c| {
+            Ok(c.execute(
+                "INSERT INTO identity_labels (device, background, intruder, ts_start, min_rssi)
+                 VALUES ('x', TRUE, TRUE, now(), -45)",
+                &[],
+            ))
+        });
+        assert!(both.unwrap().is_err(), "intruder AND background must be refused");
     }
 }

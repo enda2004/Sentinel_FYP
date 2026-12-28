@@ -12,6 +12,7 @@ use postgres::Client;
 const MIGRATIONS: &[(i32, &str, &str)] = &[
     (1, "initial", include_str!("../migrations/0001_initial.sql")),
     (2, "identity_labels", include_str!("../migrations/0002_identity_labels.sql")),
+    (3, "intruder_sessions", include_str!("../migrations/0003_intruder_sessions.sql")),
 ];
 
 /// Arbitrary but fixed: serialises migration between two programs that open
