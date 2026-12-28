@@ -12,8 +12,10 @@
 //!
 //! Split by concern: [`devices`](crate::devices) (sightings and the device
 //! table), [`people`](crate::people) (persons, enrolment, presence, ground
-//! truth) and [`schema`](crate::schema) (migrations).
+//! truth), [`alerts`](crate::alerts) and [`schema`](crate::schema)
+//! (migrations).
 
+mod alerts;
 mod devices;
 mod people;
 mod schema;
@@ -29,6 +31,7 @@ use chrono::{DateTime, Utc};
 use postgres::{Client, NoTls};
 use tracing::{info, warn};
 
+pub use alerts::AlertRow;
 pub use devices::{radio_from_str, DeviceRow, DeviceUpsert, ProbeAddress, ProbeSsid};
 pub use people::{PersonDevice, PersonRow, PresenceEventRow};
 
