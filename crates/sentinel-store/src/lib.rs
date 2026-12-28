@@ -10,8 +10,10 @@
 //! the cost is that queries are not checked at compile time, which leaves
 //! that to the tests.
 //!
-//! Migrations are in [`schema`](crate::schema).
+//! Split by concern: [`devices`](crate::devices) (sightings and the device
+//! table) and [`schema`](crate::schema) (migrations).
 
+mod devices;
 mod schema;
 
 #[cfg(test)]
@@ -24,6 +26,8 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use postgres::{Client, NoTls};
 use tracing::{info, warn};
+
+pub use devices::{radio_from_str, DeviceRow, DeviceUpsert};
 
 /// Where `cargo test` finds its database when `SENTINEL_TEST_DATABASE_URL` is
 /// not set: the `test-db` service in `docker-compose.yml` (`--profile test`).
@@ -294,6 +298,19 @@ pub fn redact(url: &str) -> String {
         return format!("{}:***", &url[..colon]);
     }
     format!("{}:***{}", &url[..colon], cut(&url[at..]))
+}
+
+/// PostgreSQL text cannot hold a NUL byte, and SSIDs, BLE local names and the
+/// summaries built from them arrive over the air from anybody. PostgreSQL
+/// rejects the whole statement, which would let a hostile network name stop a
+/// device being recorded at all. Replaced with U+FFFD, the same thing a lossy
+/// UTF-8 decode does with any other unrepresentable byte.
+pub fn pg_text(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('\0') {
+        std::borrow::Cow::Owned(s.replace('\0', "\u{FFFD}"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
 }
 
 #[cfg(test)]

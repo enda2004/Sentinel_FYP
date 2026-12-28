@@ -54,8 +54,32 @@ pub(crate) fn migrate(client: &mut Client) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::fixtures::store;
+    use crate::fixtures::{store, upsert};
     use crate::Store;
+    use chrono::Utc;
+    use sentinel_core::fingerprint::{DeviceKey, Radio};
+
+    /// Captured data cannot be regenerated, so opening a database again must
+    /// keep every row and must not re-run a migration that has already been
+    /// applied.
+    #[test]
+    fn reopening_a_database_keeps_its_data_and_applies_nothing_twice() {
+        let s = store();
+        let key = DeviceKey::Signature(Radio::Wifi, 0x1234);
+        for _ in 0..7 {
+            s.record_sighting(&upsert(key.clone(), Utc::now(), -50)).unwrap();
+        }
+
+        let again = Store::open(&s.inner.url, s.inner.schema.clone()).unwrap();
+        assert_eq!(
+            again.get_device(&key.as_string()).unwrap().unwrap().sightings,
+            7,
+            "captured data must survive a restart"
+        );
+        drop(again);
+        let third = Store::open(&s.inner.url, s.inner.schema.clone()).unwrap();
+        assert_eq!(third.get_device(&key.as_string()).unwrap().unwrap().sightings, 7);
+    }
 
     /// Every migration is recorded once, so the table doubles as an audit of
     /// which schema version the database is on.

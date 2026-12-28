@@ -695,6 +695,9 @@ dependencies = [
  "anyhow",
  "chrono",
  "postgres",
+ "sentinel-core",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]

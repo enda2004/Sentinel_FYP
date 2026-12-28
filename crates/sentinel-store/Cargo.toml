@@ -7,7 +7,10 @@ license.workspace = true
 description = "PostgreSQL persistence for the passive Wi-Fi/BLE intruder alarm"
 
 [dependencies]
+sentinel-core = { path = "../sentinel-core" }
 anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 tokio.workspace = true
