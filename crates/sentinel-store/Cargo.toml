@@ -1,0 +1,14 @@
+[package]
+name = "sentinel-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PostgreSQL persistence for the passive Wi-Fi/BLE intruder alarm"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+postgres.workspace = true
