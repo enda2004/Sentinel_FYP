@@ -553,6 +553,53 @@ mod tests {
     use crate::fixtures::{now, probe, store, upsert};
     use chrono::Duration;
 
+    #[test]
+    fn records_and_aggregates_sightings() {
+        let s = store();
+        let key = DeviceKey::Signature(Radio::Wifi, 0x1234);
+        let t0 = Utc::now();
+        s.record_sighting(&upsert(key.clone(), t0, -60)).unwrap();
+        s.record_sighting(&upsert(key.clone(), t0 + Duration::seconds(5), -40))
+            .unwrap();
+
+        let d = s.get_device(&key.as_string()).unwrap().unwrap();
+        assert_eq!(d.sightings, 2);
+        assert_eq!(d.last_rssi, Some(-40));
+        assert_eq!(d.best_rssi, Some(-40), "best RSSI is the strongest, i.e. largest");
+        assert_eq!(s.observation_count(t0 - Duration::seconds(1)).unwrap(), 2);
+    }
+
+    /// Every time-windowed query must match rows by time: a recent sighting
+    /// falls inside the window, and one before it stays out.
+    #[test]
+    fn time_windowed_queries_actually_match_recent_rows() {
+        let s = store();
+        let now = Utc::now();
+        let key = DeviceKey::Signature(Radio::Wifi, 0x1234);
+        s.record_sighting(&upsert(key.clone(), now, -50)).unwrap();
+
+        let hour_ago = now - Duration::hours(1);
+        assert_eq!(
+            s.list_devices(Some(hour_ago), true, true, 100).unwrap().len(),
+            1,
+            "a sighting from a minute ago must fall inside a one-hour window"
+        );
+        assert_eq!(
+            s.list_unclaimed(hour_ago, 100).unwrap().len(),
+            1,
+            "and must show up as an enrolment candidate"
+        );
+        assert_eq!(s.observation_count(hour_ago).unwrap(), 1);
+        assert_eq!(s.rotation_stats(hour_ago).unwrap().len(), 1);
+
+        // A window that starts after the sighting must exclude it.
+        let future = now + Duration::hours(1);
+        assert!(s.list_devices(Some(future), true, true, 100).unwrap().is_empty());
+
+        // No window at all returns everything.
+        assert_eq!(s.list_devices(None, true, true, 100).unwrap().len(), 1);
+    }
+
     /// A known limitation, pinned. The device query left-joins
     /// `person_devices`, so a device shared by two people yields one row per
     /// owner. `list_devices` therefore returns the device twice, and

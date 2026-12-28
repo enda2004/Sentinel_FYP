@@ -12,13 +12,14 @@
 //!
 //! Split by concern: [`devices`](crate::devices) (sightings and the device
 //! table), [`people`](crate::people) (persons, enrolment, presence, ground
-//! truth), [`alerts`](crate::alerts) and [`schema`](crate::schema)
-//! (migrations).
+//! truth), [`alerts`](crate::alerts), [`stats`](crate::stats) (research
+//! queries) and [`schema`](crate::schema) (migrations).
 
 mod alerts;
 mod devices;
 mod people;
 mod schema;
+mod stats;
 
 #[cfg(test)]
 mod fixtures;
@@ -34,6 +35,7 @@ use tracing::{info, warn};
 pub use alerts::AlertRow;
 pub use devices::{radio_from_str, DeviceRow, DeviceUpsert, ProbeAddress, ProbeSsid};
 pub use people::{PersonDevice, PersonRow, PresenceEventRow};
+pub use stats::RotationStat;
 
 /// Where `cargo test` finds its database when `SENTINEL_TEST_DATABASE_URL` is
 /// not set: the `test-db` service in `docker-compose.yml` (`--profile test`).
