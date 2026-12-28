@@ -395,6 +395,22 @@ impl Store {
         self.db(|c| Ok(c.query(&sql, &[&since, &limit])?.iter().map(device_from_row).collect()))
     }
 
+    /// Devices that are not attached to any person - the enrolment candidates.
+    pub fn list_unclaimed(&self, seen_since: DateTime<Utc>, limit: i64) -> Result<Vec<DeviceRow>> {
+        let sql = format!(
+            "{} WHERE pd.person_id IS NULL AND NOT d.ignored
+                AND NOT d.infrastructure AND d.last_seen >= $1
+             ORDER BY d.sightings DESC LIMIT $2",
+            device_select()
+        );
+        self.db(|c| {
+            Ok(c.query(&sql, &[&seen_since, &limit])?
+                .iter()
+                .map(device_from_row)
+                .collect())
+        })
+    }
+
     pub fn set_device_flags(
         &self,
         key: &str,
@@ -415,6 +431,24 @@ impl Store {
                 c.execute("UPDATE devices SET ignored = $2 WHERE key = $1", &[&key, &i])?;
             }
             Ok(())
+        })
+    }
+
+    /// Mark every recently seen, unenrolled, non-infrastructure device as
+    /// background.
+    ///
+    /// Returns how many devices were **newly** marked. The `NOT ambient` guard
+    /// is what makes that true: without it the count would be rows *matched*,
+    /// and a second run would report the same number again having learned
+    /// nothing.
+    pub fn mark_all_ambient(&self, seen_since: DateTime<Utc>) -> Result<usize> {
+        self.db(|c| {
+            Ok(c.execute(
+                "UPDATE devices SET ambient = TRUE
+                 WHERE last_seen >= $1 AND NOT infrastructure AND NOT ambient
+                   AND key NOT IN (SELECT device_key FROM person_devices)",
+                &[&seen_since],
+            )? as usize)
         })
     }
 
@@ -518,6 +552,33 @@ mod tests {
     use super::*;
     use crate::fixtures::{now, probe, store, upsert};
     use chrono::Duration;
+
+    /// A known limitation, pinned. The device query left-joins
+    /// `person_devices`, so a device shared by two people yields one row per
+    /// owner. `list_devices` therefore returns the device twice, and
+    /// `get_device` takes whichever row the planner emits first.
+    #[test]
+    fn a_device_shared_by_two_people_lists_once_per_owner() {
+        let s = store();
+        let key = DeviceKey::Signature(Radio::Wifi, 0x1234);
+        s.record_sighting(&upsert(key.clone(), Utc::now(), -50)).unwrap();
+        let a = s.create_person("Alice", false).unwrap();
+        let b = s.create_person("Bob", false).unwrap();
+        s.link_device(a, &key.as_string(), 1.0).unwrap();
+        s.link_device(b, &key.as_string(), 1.0).unwrap();
+
+        let devices = s.list_devices(None, true, true, 100).unwrap();
+        assert_eq!(
+            devices.len(),
+            2,
+            "one physical device, two rows - one per owner"
+        );
+        assert_eq!(devices[0].key, devices[1].key);
+
+        // And the single-device lookup picks one owner arbitrarily.
+        let one = s.get_device(&key.as_string()).unwrap().unwrap();
+        assert!(matches!(one.person_id, Some(id) if id == a || id == b));
+    }
 
     /// A sighting with no signal reading leaves the best one alone, and never
     /// stands in for one.
@@ -844,5 +905,115 @@ mod tests {
         let hostile = "<script>alert(1)</script> ' \" \\ ";
         s.set_device_flags(&k, Some(hostile), None, None).unwrap();
         assert_eq!(row(&s).label.as_deref(), Some(hostile));
+    }
+
+    // -------------------------------------------------- learn background
+
+    /// Learning the background marks what is in range now, and nothing else.
+    ///
+    /// The `NOT IN (SELECT … person_devices)` clause is the interesting part:
+    /// an enrolled device belongs to somebody, so it must never be filed as
+    /// background.
+    #[test]
+    fn learning_the_background_spares_enrolled_infrastructure_and_stale_devices() {
+        let s = store();
+        let now = Utc::now();
+
+        let ordinary = DeviceKey::Signature(Radio::Wifi, 0x1111);
+        let enrolled = DeviceKey::Signature(Radio::Wifi, 0x2222);
+        let infra = DeviceKey::Signature(Radio::Wifi, 0x3333);
+        let stale = DeviceKey::Signature(Radio::Wifi, 0x4444);
+
+        s.record_sighting(&upsert(ordinary.clone(), now, -50)).unwrap();
+        s.record_sighting(&upsert(enrolled.clone(), now, -50)).unwrap();
+        let mut beacon = upsert(infra.clone(), now, -50);
+        beacon.infrastructure = true;
+        s.record_sighting(&beacon).unwrap();
+        s.record_sighting(&upsert(stale.clone(), now - Duration::days(2), -50))
+            .unwrap();
+
+        let dana = s.create_person("Dana", false).unwrap();
+        s.link_device(dana, &enrolled.as_string(), 1.0).unwrap();
+
+        let marked = s.mark_all_ambient(now - Duration::hours(1)).unwrap();
+        assert_eq!(
+            marked, 1,
+            "only the unenrolled, non-infrastructure, recently-seen device"
+        );
+
+        let ambient = |k: &DeviceKey| s.get_device(&k.as_string()).unwrap().unwrap().ambient;
+        assert!(ambient(&ordinary), "an ordinary background device is learned");
+        assert!(
+            !ambient(&enrolled),
+            "an enrolled device must never be filed as background"
+        );
+        assert!(!ambient(&infra), "infrastructure is inventoried, not learned");
+        assert!(!ambient(&stale), "a device outside the window is not in range now");
+
+        // Running it twice is idempotent, and the count is honest: the second
+        // pass learned nothing, so it reports nothing. That is what the
+        // `NOT ambient` guard is for.
+        assert_eq!(
+            s.mark_all_ambient(now - Duration::hours(1)).unwrap(),
+            0,
+            "a second pass learns nothing and must say so"
+        );
+        assert!(ambient(&ordinary), "and leaves the first pass's work in place");
+        assert!(!ambient(&enrolled), "a second pass must not capture the enrolled device");
+
+        // Unlinking then re-learning does pick the device up: enrolment is the
+        // only thing that was protecting it.
+        assert!(
+            s.unlink_device(dana, &enrolled.as_string()).unwrap(),
+            "the link existed, so unlinking reports that it did something"
+        );
+        assert!(!ambient(&enrolled), "still background-free before the re-run");
+        assert_eq!(
+            s.mark_all_ambient(now - Duration::hours(1)).unwrap(),
+            1,
+            "exactly the one device that just became eligible"
+        );
+        assert!(
+            ambient(&enrolled),
+            "once unlinked, the device is background like any other"
+        );
+    }
+
+    /// The count shown beside a device must be 1 for an address-keyed device,
+    /// not "every address that ever shared its degenerate signature", or a
+    /// person would appear to own far more addresses than they do.
+    #[test]
+    fn an_address_keyed_device_reports_one_address_not_its_signature_peers() {
+        let s = store();
+        let now = Utc::now();
+        for addr in ["b8:27:eb:00:00:01", "b8:27:eb:00:00:02", "b8:27:eb:00:00:03"] {
+            let mut up = probe(addr, "SomeNet", now);
+            up.key = DeviceKey::Address(Radio::Wifi, addr.parse().unwrap());
+            up.signature = 0xdead_beef;
+            s.record_sighting(&up).unwrap();
+        }
+        let key = DeviceKey::Address(Radio::Wifi, "b8:27:eb:00:00:01".parse().unwrap());
+        assert_eq!(
+            s.get_device(&key.as_string()).unwrap().unwrap().address_count,
+            1,
+            "an address-keyed device has one address: its own"
+        );
+
+        let pid = s.create_person("Sam", true).unwrap();
+        s.link_device(pid, &key.as_string(), 1.0).unwrap();
+        assert_eq!(s.list_persons().unwrap()[0].devices[0].address_count, 1);
+
+        // A signature-keyed device still counts its real rotations.
+        let sig = DeviceKey::Signature(Radio::Wifi, 0x1234);
+        for addr in ["b2:00:00:00:00:01", "b2:00:00:00:00:02"] {
+            let mut up = upsert(sig.clone(), now, -50);
+            up.address = addr.to_string();
+            s.record_sighting(&up).unwrap();
+        }
+        assert_eq!(
+            s.get_device(&sig.as_string()).unwrap().unwrap().address_count,
+            2,
+            "a fingerprint identity still reports what it rotated through"
+        );
     }
 }
