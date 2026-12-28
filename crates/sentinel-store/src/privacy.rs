@@ -1,4 +1,4 @@
-//! Retention (GDPR Art. 5(1)(e)).
+//! Retention (GDPR Art. 5(1)(e)) and erasure (Art. 17).
 
 use anyhow::Result;
 use chrono::{Duration, Utc};
@@ -47,6 +47,23 @@ fn without_network_names(evidence: &str) -> Option<(String, String)> {
     let e = Evidence::Wifi(w);
     Some((serde_json::to_string(&e).ok()?, e.describe()))
 }
+
+/// What `erase_person` did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Erasure {
+    /// Devices enrolled to this person alone: deleted with every sighting.
+    pub devices_erased: usize,
+    /// Devices also enrolled to someone else: unlinked from this person and
+    /// kept, because their sightings are the other person's data too.
+    pub shared_devices_kept: usize,
+    /// Rows of address history (`address_rotations`) deleted.
+    pub addresses_erased: usize,
+    /// Alerts that named one of the erased devices, now naming nothing.
+    pub alerts_anonymised: usize,
+}
+
+/// What an anonymised alert's detail reads.
+pub const ERASED_DETAIL: &str = "(erased)";
 
 impl Store {
     /// Delete data past its retention window. GDPR Art. 5(1)(e).
@@ -119,6 +136,108 @@ impl Store {
             })
         })
     }
+
+    /// Erase a person's data. GDPR Art. 17. `None` when there was no such
+    /// person, so an erasure request that matched nothing cannot be confirmed
+    /// to a data subject as done.
+    ///
+    /// For each device enrolled to this person **alone**: the device, every
+    /// sighting of it, every address recorded for it (`address_rotations`) and
+    /// every network name those addresses probed for are deleted, and alerts that
+    /// named it are anonymised - kept, so the number of alerts does not change
+    /// after the fact, but naming no device and saying nothing. A device also
+    /// enrolled to someone else is only unlinked: its data is theirs too.
+    /// The person's presence history and ground-truth log go with the person
+    /// row (`ON DELETE CASCADE`).
+    ///
+    /// One phone can be recorded as several devices, because the network names
+    /// it asks for are part of its Wi-Fi fingerprint. Only the devices enrolled
+    /// to the person are found. Any other row of the same phone is not, and goes
+    /// at the retention limit.
+    pub fn erase_person(&self, person_id: i64) -> Result<Option<Erasure>> {
+        self.db(|c| {
+            let mut tx = c.transaction()?;
+            if tx.query_opt("SELECT 1 FROM persons WHERE id = $1", &[&person_id])?.is_none() {
+                return Ok(None);
+            }
+
+            // Theirs alone, and shared with someone else.
+            let mut own: Vec<String> = Vec::new();
+            let mut shared = 0usize;
+            for row in tx.query(
+                "SELECT pd.device_key,
+                        EXISTS (SELECT 1 FROM person_devices o
+                                 WHERE o.device_key = pd.device_key AND o.person_id <> $1)
+                   FROM person_devices pd WHERE pd.person_id = $1",
+                &[&person_id],
+            )? {
+                if row.get::<_, bool>(1) {
+                    shared += 1;
+                } else {
+                    own.push(row.get(0));
+                }
+            }
+
+            // The addresses each device used, while the device rows still
+            // exist to resolve them. How depends on *which kind* of key it is,
+            // and getting that wrong destroys other people's data:
+            //
+            // * **Signature-keyed** (`:sig:`) - the fingerprint passed the
+            //   entropy threshold and stands in for the device across
+            //   rotations, so every address under it in `address_rotations` is
+            //   this device. Bridge through the signature.
+            //
+            // * **Address-keyed** (`:mac:`) - the identity *is* the address,
+            //   because it does not rotate or because the fingerprint was too
+            //   weak to stand in for it. Bridging through the signature is
+            //   actively wrong: an associated-client frame carries no IEs, no
+            //   rates and no caps, so every associated client on the network
+            //   hashes to the *same* signature, and erasing one person would
+            //   delete the network names and address history of everybody
+            //   else's. Use the device's own address and nothing else.
+            const THEIR_ROTATIONS: &str = "
+                SELECT ar.signature, ar.radio, ar.address
+                  FROM address_rotations ar JOIN devices d ON d.radio = ar.radio
+                 WHERE d.key = ANY($1)
+                   AND ((strpos(d.key, ':sig:') > 0 AND ar.signature = d.signature)
+                     OR (strpos(d.key, ':sig:') = 0 AND ar.address = d.address))";
+            tx.execute(
+                &format!(
+                    "DELETE FROM probe_ssids WHERE address IN (
+                        SELECT address FROM ({THEIR_ROTATIONS}) r
+                        UNION
+                        SELECT d.address FROM devices d
+                         WHERE d.key = ANY($1) AND d.address IS NOT NULL
+                     )"
+                ),
+                &[&own],
+            )?;
+            let addresses = tx.execute(
+                &format!(
+                    "DELETE FROM address_rotations
+                      WHERE (signature, radio, address) IN ({THEIR_ROTATIONS})"
+                ),
+                &[&own],
+            )?;
+            let alerts = tx.execute(
+                "UPDATE alerts SET device_key = NULL, rssi = NULL, detail = $2
+                  WHERE device_key = ANY($1)",
+                &[&own, &ERASED_DETAIL],
+            )?;
+            tx.execute("DELETE FROM observations WHERE device_key = ANY($1)", &[&own])?;
+            let devices = tx.execute("DELETE FROM devices WHERE key = ANY($1)", &[&own])?;
+            // Cascades to their remaining (shared) links, presence history and
+            // ground-truth log.
+            tx.execute("DELETE FROM persons WHERE id = $1", &[&person_id])?;
+            tx.commit()?;
+            Ok(Some(Erasure {
+                devices_erased: devices as usize,
+                shared_devices_kept: shared,
+                addresses_erased: addresses as usize,
+                alerts_anonymised: alerts as usize,
+            }))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -126,6 +245,58 @@ mod tests {
     use crate::fixtures::{probe, store, upsert};
     use chrono::{Duration, Utc};
     use sentinel_core::fingerprint::{DeviceKey, Radio};
+
+    #[test]
+    fn erasure_removes_a_person_and_their_enrolled_devices() {
+        let s = store();
+        let key = DeviceKey::Signature(Radio::Wifi, 0x1234);
+        s.record_sighting(&upsert(key.clone(), Utc::now(), -50)).unwrap();
+        let pid = s.create_person("Subject A", true).unwrap();
+        s.link_device(pid, &key.as_string(), 1.0).unwrap();
+
+        let e = s.erase_person(pid).unwrap().expect("the person existed");
+        assert_eq!((e.devices_erased, e.shared_devices_kept), (1, 0));
+        assert!(s.list_persons().unwrap().is_empty());
+        assert!(s.get_device(&key.as_string()).unwrap().is_none());
+        assert_eq!(s.observation_count(Utc::now() - Duration::days(1)).unwrap(), 0);
+    }
+
+    /// Erasure reaches the address history and the alerts.
+    ///
+    /// The device used two addresses and raised an alert whose detail quotes
+    /// a network name. After erasure no address of it is left in the address
+    /// history, and the alert is still counted but names nothing: no device,
+    /// no signal strength, no text.
+    #[test]
+    fn erasure_anonymises_alerts_and_deletes_the_address_history() {
+        let s = store();
+        let key = DeviceKey::Signature(Radio::Wifi, 0x1234);
+        let now = Utc::now();
+        for (i, addr) in ["b2:00:00:00:00:01", "b2:00:00:00:00:02"].iter().enumerate() {
+            let mut up = upsert(key.clone(), now + Duration::minutes(i as i64 * 15), -50);
+            up.address = addr.to_string();
+            s.record_sighting(&up).unwrap();
+        }
+        let pid = s.create_person("Subject A", true).unwrap();
+        s.link_device(pid, &key.as_string(), 1.0).unwrap();
+        s.insert_alert(now, "unknown_device", Some(&key.as_string()), Some(-50), "probe for HomeNet")
+            .unwrap();
+        assert_eq!(s.rotation_stats(now - Duration::hours(1)).unwrap()[0].addresses, 2);
+
+        let e = s.erase_person(pid).unwrap().unwrap();
+        assert_eq!((e.addresses_erased, e.alerts_anonymised), (2, 1));
+
+        let alerts = s.list_alerts(now - Duration::hours(1), 10).unwrap();
+        assert_eq!(alerts.len(), 1, "still counted, so the number of alerts does not change");
+        assert_eq!(alerts[0].kind, "unknown_device");
+        assert_eq!(alerts[0].device_key, None);
+        assert_eq!(alerts[0].rssi, None);
+        assert_eq!(alerts[0].detail, crate::ERASED_DETAIL);
+        assert!(
+            s.rotation_stats(now - Duration::hours(1)).unwrap().is_empty(),
+            "no address recorded for the device survives"
+        );
+    }
 
     /// Retention reaches the address history (on the sightings' window) and
     /// every alert, acknowledged or not (on the presence history's).
@@ -147,6 +318,35 @@ mod tests {
         let left = s.list_alerts(ancient - Duration::days(1), 10).unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].detail, "recent", "the unacknowledged 400-day-old alert went");
+    }
+
+    /// A device enrolled to two people is the second person's data too:
+    /// erasing the first unlinks it and keeps it, with its sightings, its
+    /// address history and its alerts untouched.
+    #[test]
+    fn erasing_one_person_keeps_a_device_shared_with_another() {
+        let s = store();
+        let key = DeviceKey::Signature(Radio::Ble, 0xabcd);
+        let now = Utc::now();
+        s.record_sighting(&upsert(key.clone(), now, -50)).unwrap();
+        s.insert_alert(now, "unknown_device", Some(&key.as_string()), Some(-50), "x").unwrap();
+        let a = s.create_person("Alice", false).unwrap();
+        let b = s.create_person("Bob", false).unwrap();
+        s.link_device(a, &key.as_string(), 1.0).unwrap();
+        s.link_device(b, &key.as_string(), 1.0).unwrap();
+
+        let e = s.erase_person(a).unwrap().unwrap();
+        assert_eq!(e, crate::Erasure { shared_devices_kept: 1, ..Default::default() });
+
+        let persons = s.list_persons().unwrap();
+        assert_eq!(persons.len(), 1);
+        assert_eq!(persons[0].name, "Bob");
+        assert_eq!(persons[0].devices.len(), 1, "Bob keeps the device");
+        assert!(s.get_device(&key.as_string()).unwrap().is_some());
+        assert_eq!(s.observation_count(now - Duration::hours(1)).unwrap(), 1);
+        assert_eq!(s.rotation_stats(now - Duration::hours(1)).unwrap().len(), 1);
+        let alerts = s.list_alerts(now - Duration::hours(1), 10).unwrap();
+        assert_eq!(alerts[0].device_key.as_deref(), Some(key.as_string().as_str()));
     }
 
     /// Storage limitation for probed-for network names, Art. 5(1)(e). The
@@ -209,6 +409,101 @@ mod tests {
         assert_eq!(alerts[1].device_key.as_ref(), Some(&keys[0]));
 
         assert_eq!(s.prune(30, 180, 7).unwrap().names_cleared, 0, "and only once");
+    }
+
+    /// Art. 17 for probed-for network names. `probe_ssids` is keyed on the
+    /// address and the person is enrolled against a device key, so erasure has
+    /// to bridge the two through `address_rotations` - including the addresses
+    /// the device has since rotated away from, which are the ones a naive
+    /// `WHERE address = devices.address` would miss.
+    #[test]
+    fn erasure_removes_the_networks_an_erased_persons_device_probed_for() {
+        let s = store();
+        let now = Utc::now();
+
+        // The enrolled device, on two addresses over time. Both probe for the
+        // same network, so both land in `probe_ssids` and both must go.
+        let mut key = None;
+        for (i, addr) in ["b2:00:00:00:00:01", "b2:00:00:00:00:02"].iter().enumerate() {
+            let up = probe(addr, "Sam-iPhone-Hotspot", now + Duration::minutes(i as i64));
+            key = Some(up.key.as_string());
+            s.record_sighting(&up).unwrap();
+        }
+        // Somebody else's device, which must survive untouched.
+        s.record_sighting(&probe("b2:00:00:00:00:09", "SomeoneElseNet", now)).unwrap();
+
+        let pid = s.create_person("Subject A", true).unwrap();
+        s.link_device(pid, key.as_ref().unwrap(), 1.0).unwrap();
+
+        assert_eq!(s.probe_ssids_since(now - Duration::hours(1), 100).unwrap().len(), 3);
+        s.erase_person(pid).unwrap();
+
+        let left = s.probe_ssids_since(now - Duration::hours(1), 100).unwrap();
+        assert_eq!(left.len(), 1, "both of the erased device's addresses are gone");
+        assert_eq!(left[0].address, "b2:00:00:00:00:09");
+        assert_eq!(left[0].ssids[0].ssid, "SomeoneElseNet");
+    }
+
+    /// An associated-client frame carries no IEs, no rates and no caps, so
+    /// every associated client on a network hashes to the *same* signature.
+    /// Bridging an address-keyed device through that signature would delete
+    /// other households' network names because somebody else exercised their
+    /// right to erasure.
+    ///
+    /// An address-keyed device has exactly one address - that is what being
+    /// address-keyed means - so erasure must take that and nothing else.
+    #[test]
+    fn erasing_an_address_keyed_device_does_not_take_the_neighbours_with_it() {
+        let s = store();
+        let now = Utc::now();
+
+        // Two address-keyed devices that share a signature, as every
+        // associated client on one network does. Built explicitly so the test
+        // states the precondition rather than relying on it.
+        let mine = "b8:27:eb:00:00:01";
+        let theirs = "b8:27:eb:00:00:02";
+        for addr in [mine, theirs] {
+            let mut up = probe(addr, "SomeNet", now);
+            up.key = DeviceKey::Address(Radio::Wifi, addr.parse().unwrap());
+            up.signature = 0xdead_beef; // the shared, degenerate hash
+            s.record_sighting(&up).unwrap();
+        }
+        // Give each its own probed-for network too.
+        for (addr, ssid) in [(mine, "MyHomeNet"), (theirs, "TheirHomeNet")] {
+            let mut up = probe(addr, ssid, now);
+            up.key = DeviceKey::Address(Radio::Wifi, addr.parse().unwrap());
+            up.signature = 0xdead_beef;
+            s.record_sighting(&up).unwrap();
+        }
+        assert_eq!(
+            s.probe_ssids_since(now - Duration::hours(1), 100).unwrap().len(),
+            2,
+            "precondition: two addresses, both holding network names"
+        );
+
+        let pid = s.create_person("Subject A", true).unwrap();
+        s.link_device(pid, &DeviceKey::Address(Radio::Wifi, mine.parse().unwrap()).as_string(), 1.0)
+            .unwrap();
+        let e = s.erase_person(pid).unwrap().unwrap();
+        assert_eq!(e.addresses_erased, 1, "its own address only, not the shared signature's");
+
+        let left = s.probe_ssids_since(now - Duration::hours(1), 100).unwrap();
+        assert_eq!(left.len(), 1, "only the erased person's address may go");
+        assert_eq!(left[0].address, theirs);
+        let mut names: Vec<&str> = left[0].ssids.iter().map(|e| e.ssid.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["SomeNet", "TheirHomeNet"]);
+
+        // And the neighbour's address history survives too.
+        let left: Vec<String> = s
+            .db(|c| {
+                Ok(c.query("SELECT address FROM address_rotations", &[])?
+                    .iter()
+                    .map(|r| r.get(0))
+                    .collect())
+            })
+            .unwrap();
+        assert_eq!(left, [theirs]);
     }
 
     #[test]

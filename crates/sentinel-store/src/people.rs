@@ -292,4 +292,53 @@ mod tests {
         assert_eq!(d.address_count, 3, "every address seen under the fingerprint");
         assert_eq!(d.weight, 0.5);
     }
+
+    /// Deleting, unlinking, erasing and acknowledging must distinguish "I did
+    /// it" from "there was nothing to do". An `UPDATE` or `DELETE` matching zero
+    /// rows is not an error, so a caller that is not told would confirm, for
+    /// example, an Art. 17 erasure that matched nobody.
+    #[test]
+    fn mutating_calls_report_whether_they_actually_did_anything() {
+        let s = store();
+        let key = DeviceKey::Signature(Radio::Wifi, 0x1234);
+        s.record_sighting(&upsert(key.clone(), Utc::now(), -50)).unwrap();
+        let dana = s.create_person("Dana", false).unwrap();
+        s.link_device(dana, &key.as_string(), 1.0).unwrap();
+        let alert = s
+            .insert_alert(Utc::now(), "unknown_device", None, Some(-50), "test")
+            .unwrap();
+
+        // Nothing there: false, every time.
+        assert!(!s.ack_alert(999_999).unwrap(), "acked an alert that does not exist");
+        assert!(!s.delete_person(999_999).unwrap(), "deleted a person that does not exist");
+        assert!(s.erase_person(999_999).unwrap().is_none(), "erased a person that does not exist");
+        assert!(
+            !s.unlink_device(dana, "never:linked:0").unwrap(),
+            "unlinked a device that was never linked"
+        );
+        assert!(
+            !s.unlink_device(999_999, &key.as_string()).unwrap(),
+            "unlinked from a person that does not exist"
+        );
+
+        // Something there: true, and it really happened.
+        assert!(s.ack_alert(alert).unwrap());
+        assert!(s.list_alerts(Utc::now() - Duration::hours(1), 10).unwrap()[0].acked);
+
+        assert!(s.unlink_device(dana, &key.as_string()).unwrap());
+        assert!(s.list_persons().unwrap()[0].devices.is_empty());
+        assert!(
+            !s.unlink_device(dana, &key.as_string()).unwrap(),
+            "unlinking twice does not do it twice"
+        );
+
+        assert!(s.delete_person(dana).unwrap());
+        assert!(s.list_persons().unwrap().is_empty());
+        assert!(!s.delete_person(dana).unwrap(), "deleting twice does not do it twice");
+
+        // And erasure of a person who exists still reports true.
+        let erik = s.create_person("Erik", false).unwrap();
+        assert!(s.erase_person(erik).unwrap().is_some());
+        assert!(s.erase_person(erik).unwrap().is_none());
+    }
 }
