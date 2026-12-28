@@ -27,7 +27,7 @@ use chrono::{DateTime, Utc};
 use postgres::{Client, NoTls};
 use tracing::{info, warn};
 
-pub use devices::{radio_from_str, DeviceRow, DeviceUpsert};
+pub use devices::{radio_from_str, DeviceRow, DeviceUpsert, ProbeAddress, ProbeSsid};
 
 /// Where `cargo test` finds its database when `SENTINEL_TEST_DATABASE_URL` is
 /// not set: the `test-db` service in `docker-compose.yml` (`--profile test`).

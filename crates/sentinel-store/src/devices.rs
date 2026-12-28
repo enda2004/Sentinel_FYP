@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use postgres::Row;
 use serde::{Deserialize, Serialize};
 
-use sentinel_core::fingerprint::{DeviceKey, Evidence, Radio};
+use sentinel_core::fingerprint::{DeviceKey, Evidence, Radio, WifiFrame};
 use sentinel_core::mac::{MacAddr, MacKind};
 
 use crate::{pg_text, Store};
@@ -67,6 +67,39 @@ pub struct DeviceUpsert {
     /// chatty BLE advertiser need not write thousands of near-identical rows a
     /// minute; the device row itself is always kept current.
     pub log_raw: bool,
+}
+
+/// One network an address has probed for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeSsid {
+    /// **Attacker-controlled data received over the air.** Anything that
+    /// displays it must escape it: a network named `<script>…</script>` takes
+    /// one phone hotspot to create.
+    pub ssid: String,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    pub sightings: i64,
+}
+
+/// Every network one hardware address has been heard asking for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeAddress {
+    pub address: String,
+    /// Derived from the address, not stored: see `probe_ssids_since`.
+    pub mac_kind: String,
+    /// `None` for every randomised address, which is most of them.
+    pub vendor: Option<String>,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    /// Probe requests counted across every network below.
+    pub sightings: i64,
+    pub ssids: Vec<ProbeSsid>,
+}
+
+impl ProbeAddress {
+    pub fn ssid_count(&self) -> usize {
+        self.ssids.len()
+    }
 }
 
 /// Convenience for callers that only have a radio string.
@@ -195,9 +228,130 @@ impl Store {
                 )?;
             }
 
+            // Track address churn per fingerprint - the randomisation dataset.
+            tx.execute(
+                "INSERT INTO address_rotations
+                    (signature, radio, address, mac_kind, first_seen, last_seen, sightings)
+                 VALUES ($1,$2,$3,$4,$5,$5,1)
+                 ON CONFLICT (signature, radio, address) DO UPDATE SET
+                    last_seen = excluded.last_seen,
+                    sightings = address_rotations.sightings + 1",
+                &[&signature, &radio, &up.address, &mac_kind, &up.ts],
+            )?;
+
+            // What this address asked for. See the `probe_ssids` comment in the
+            // schema for why this is keyed on the address rather than on the
+            // device key - briefly, because the SSID is part of the fingerprint,
+            // so filing it under the fingerprint would file each network
+            // separately.
+            //
+            // Only directed probe requests qualify. A beacon's SSID is the
+            // network an access point *is*, not one a person is looking for,
+            // and a broadcast probe names nothing at all.
+            if let Evidence::Wifi(w) = &up.evidence {
+                if w.frame == WifiFrame::ProbeRequest {
+                    for ssid in &w.directed_ssids {
+                        if ssid.is_empty() {
+                            continue;
+                        }
+                        let ssid_text = pg_text(ssid);
+                        let ssid: &str = &ssid_text;
+                        tx.execute(
+                            "INSERT INTO probe_ssids (address, ssid, first_seen, last_seen, sightings)
+                             VALUES ($1,$2,$3,$3,1)
+                             ON CONFLICT (address, ssid) DO UPDATE SET
+                                last_seen = excluded.last_seen,
+                                sightings = probe_ssids.sightings + 1",
+                            &[&up.address, &ssid, &up.ts],
+                        )?;
+                    }
+                }
+            }
+
             tx.commit()?;
             Ok(())
         })
+    }
+
+    /// Every SSID each address has probed for inside the window, grouped by
+    /// address and ordered so the chatty addresses come first.
+    ///
+    /// `limit` caps the number of *addresses* returned, not rows, so an address
+    /// never comes back with a truncated network list - a half-shown
+    /// preferred-network list would read as a complete one.
+    pub fn probe_ssids_since(
+        &self,
+        since: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<ProbeAddress>> {
+        let rows = self.db(|c| {
+            Ok(c.query(
+                "SELECT p.address, p.ssid, p.first_seen, p.last_seen, p.sightings
+                 FROM probe_ssids p
+                 JOIN (SELECT address FROM probe_ssids WHERE last_seen >= $1
+                       GROUP BY address
+                       ORDER BY COUNT(*) DESC, MAX(last_seen) DESC
+                       LIMIT $2) t ON t.address = p.address
+                 WHERE p.last_seen >= $1
+                 ORDER BY p.last_seen DESC",
+                &[&since, &limit],
+            )?)
+        })?;
+
+        let mut out: Vec<ProbeAddress> = Vec::new();
+        let mut index: std::collections::HashMap<String, usize> = Default::default();
+        for r in rows {
+            let address: String = r.get(0);
+            let entry = ProbeSsid {
+                ssid: r.get(1),
+                first_seen: r.get(2),
+                last_seen: r.get(3),
+                sightings: r.get(4),
+            };
+            match index.get(&address) {
+                Some(&i) => {
+                    let e: &mut ProbeAddress = &mut out[i];
+                    e.last_seen = e.last_seen.max(entry.last_seen);
+                    e.first_seen = e.first_seen.min(entry.first_seen);
+                    e.sightings += entry.sightings;
+                    e.ssids.push(entry);
+                }
+                None => {
+                    // `mac_kind` and `vendor` are *derived* from the address
+                    // rather than stored beside it. Both are pure functions of
+                    // the six bytes - only Wi-Fi probe requests reach this
+                    // table, so `classify_wifi` is the right classifier - and
+                    // deriving keeps one source of truth. `vendor_for` returns
+                    // `None` for every randomised address rather than reading a
+                    // vendor out of random bytes, which is the overwhelming
+                    // majority of rows here.
+                    let mac = address.parse::<MacAddr>().ok();
+                    let kind = mac.map(|m| MacKind::classify_wifi(&m));
+                    index.insert(address.clone(), out.len());
+                    out.push(ProbeAddress {
+                        vendor: mac
+                            .zip(kind)
+                            .and_then(|(m, k)| sentinel_core::oui::vendor_for(&m, k))
+                            .map(str::to_string),
+                        mac_kind: kind.map(|k| k.as_str()).unwrap_or("unknown").to_string(),
+                        address,
+                        first_seen: entry.first_seen,
+                        last_seen: entry.last_seen,
+                        sightings: entry.sightings,
+                        ssids: vec![entry],
+                    });
+                }
+            }
+        }
+
+        // The interesting rows are the ones naming several networks.
+        out.sort_by(|a, b| {
+            b.ssids
+                .len()
+                .cmp(&a.ssids.len())
+                .then(b.last_seen.cmp(&a.last_seen))
+        });
+        Ok(out)
     }
 
     /// One device. A device shared by two people joins to two rows; the first
@@ -362,7 +516,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{store, upsert};
+    use crate::fixtures::{now, probe, store, upsert};
     use chrono::Duration;
 
     /// A sighting with no signal reading leaves the best one alone, and never
@@ -453,6 +607,192 @@ mod tests {
         assert_eq!(get("randomised_no_oui"), 1);
         assert_eq!(get("ble_company_id"), 0);
     }
+
+    /// **The reason the `probe_ssids` table exists.**
+    ///
+    /// A device probing for three networks is filed as three separate `devices`
+    /// rows, because `directed_ssids` is folded into `WifiEvidence::signature`.
+    /// `probe_ssids`, keyed on the address instead, puts them back together -
+    /// which no query over `devices` can do, and no query over `observations`
+    /// can even attempt, because it has no SSID column.
+    #[test]
+    fn probes_group_by_address_across_the_fingerprint_split() {
+        let s = store();
+        let t0 = Utc::now();
+        let addr = "b2:11:22:33:44:55";
+        for (i, ssid) in ["HomeNet", "WorkNet", "CafeWiFi"].iter().enumerate() {
+            s.record_sighting(&probe(addr, ssid, t0 + Duration::seconds(i as i64)))
+                .unwrap();
+        }
+
+        // Three device rows - the split this feature has to work around.
+        assert_eq!(
+            s.list_devices(None, true, true, 100).unwrap().len(),
+            3,
+            "one physical device, three signatures, three rows"
+        );
+
+        // One address, three networks.
+        let probes = s.probe_ssids_since(t0 - Duration::hours(1), 100).unwrap();
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].address, addr);
+        assert_eq!(probes[0].ssid_count(), 3);
+        assert_eq!(probes[0].mac_kind, "random_wifi", "derived from the address");
+        assert_eq!(probes[0].vendor, None, "a randomised address has no OUI to look up");
+        let mut names: Vec<&str> = probes[0].ssids.iter().map(|e| e.ssid.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["CafeWiFi", "HomeNet", "WorkNet"]);
+        assert_eq!(probes[0].sightings, 3);
+    }
+
+    /// Repeat probes bump the counter and `last_seen` rather than duplicating,
+    /// and `first_seen` is held at the earliest sighting.
+    #[test]
+    fn repeated_probes_for_one_network_accumulate() {
+        let s = store();
+        let t0 = now();
+        for i in 0..5 {
+            s.record_sighting(&probe("b2:00:00:00:00:01", "HomeNet", t0 + Duration::minutes(i)))
+                .unwrap();
+        }
+        let probes = s.probe_ssids_since(t0 - Duration::hours(1), 100).unwrap();
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].ssid_count(), 1);
+        let e = &probes[0].ssids[0];
+        assert_eq!(e.sightings, 5);
+        assert_eq!(e.first_seen, t0);
+        assert_eq!(e.last_seen, t0 + Duration::minutes(4));
+    }
+
+    /// Only a *directed* probe request may name a preferred network. A beacon's
+    /// SSID is the network an access point is, not one somebody is looking for,
+    /// and a broadcast probe names nothing - recording either as a preference
+    /// would put the neighbours' own network names in a person's location
+    /// history.
+    #[test]
+    fn only_directed_probe_requests_record_a_preferred_network() {
+        let s = store();
+        let t0 = Utc::now();
+
+        let mut beacon = probe("b8:27:eb:00:00:01", "NeighbourNet", t0);
+        if let Evidence::Wifi(w) = &mut beacon.evidence {
+            w.frame = WifiFrame::Beacon;
+        }
+        beacon.key = DeviceKey::Address(Radio::Wifi, "b8:27:eb:00:00:01".parse().unwrap());
+        s.record_sighting(&beacon).unwrap();
+
+        let mut broadcast = probe("b2:00:00:00:00:02", "", t0);
+        if let Evidence::Wifi(w) = &mut broadcast.evidence {
+            w.ssid = None;
+            w.directed_ssids.clear();
+        }
+        s.record_sighting(&broadcast).unwrap();
+
+        assert!(
+            s.probe_ssids_since(t0 - Duration::hours(1), 100).unwrap().is_empty(),
+            "neither a beacon nor a broadcast probe states a preference"
+        );
+    }
+
+    /// The window limits how much of a person's network list is ever shown, so
+    /// it has to actually bound the result.
+    #[test]
+    fn probe_window_bounds_the_result_and_chatty_addresses_sort_first() {
+        let s = store();
+        let now = Utc::now();
+
+        // Two networks, inside the window.
+        for ssid in ["HomeNet", "WorkNet"] {
+            s.record_sighting(&probe("b2:00:00:00:00:01", ssid, now)).unwrap();
+        }
+        // One network, inside the window.
+        s.record_sighting(&probe("b2:00:00:00:00:02", "HomeNet", now)).unwrap();
+        // One network, three hours ago.
+        s.record_sighting(&probe("b2:00:00:00:00:03", "OldNet", now - Duration::hours(3)))
+            .unwrap();
+
+        let hour = s.probe_ssids_since(now - Duration::hours(1), 100).unwrap();
+        assert_eq!(hour.len(), 2, "the three-hour-old address is outside the window");
+        assert_eq!(hour[0].ssid_count(), 2, "the chatty address sorts first");
+        assert_eq!(hour[0].address, "b2:00:00:00:00:01");
+        assert_eq!(hour[1].ssid_count(), 1);
+
+        let day = s.probe_ssids_since(now - Duration::days(1), 100).unwrap();
+        assert_eq!(day.len(), 3, "a wider window reaches it");
+
+        // A window in the future matches nothing rather than everything.
+        assert!(s.probe_ssids_since(now + Duration::hours(1), 100).unwrap().is_empty());
+    }
+
+    /// `limit` caps addresses, not rows: a returned address must always carry
+    /// its complete network list, because a truncated preferred-network list
+    /// reads exactly like a complete one.
+    #[test]
+    fn the_limit_caps_addresses_and_never_truncates_a_network_list() {
+        let s = store();
+        let now = Utc::now();
+        for a in 1..=3 {
+            let addr = format!("b2:00:00:00:00:0{a}");
+            for ssid in ["one", "two", "three"] {
+                s.record_sighting(&probe(&addr, ssid, now)).unwrap();
+            }
+        }
+        let probes = s.probe_ssids_since(now - Duration::hours(1), 2).unwrap();
+        assert_eq!(probes.len(), 2, "two addresses");
+        for p in &probes {
+            assert_eq!(p.ssid_count(), 3, "each with its whole list intact");
+        }
+    }
+
+    /// A universal address is resolved to a vendor; a randomised one never is.
+    /// Both are derived from the six bytes rather than stored, so this pins that
+    /// the derivation is wired up at all.
+    #[test]
+    fn a_universal_probing_address_resolves_to_a_vendor() {
+        let s = store();
+        let now = Utc::now();
+        s.record_sighting(&probe("b8:27:eb:00:00:01", "HomeNet", now)).unwrap();
+        let probes = s.probe_ssids_since(now - Duration::hours(1), 10).unwrap();
+        assert_eq!(probes[0].mac_kind, "universal");
+        assert!(
+            probes[0].vendor.as_deref().unwrap_or("").to_lowercase().contains("raspberry"),
+            "got {:?}",
+            probes[0].vendor
+        );
+    }
+
+    /// An SSID is attacker-controlled data arriving over the air, and it is
+    /// stored and returned verbatim - escaping is the *renderer's* job, not the
+    /// store's. This pins that the store neither mangles nor interprets it, so
+    /// whatever escapes it for display works on exactly what was captured.
+    #[test]
+    fn a_hostile_ssid_round_trips_byte_for_byte() {
+        let s = store();
+        let now = Utc::now();
+        let hostile = r#"<script>alert(1)</script> Dave's "net" <img onerror=alert(1)>"#;
+        s.record_sighting(&probe("b2:00:00:00:00:01", hostile, now)).unwrap();
+        let probes = s.probe_ssids_since(now - Duration::hours(1), 10).unwrap();
+        assert_eq!(probes[0].ssids[0].ssid, hostile);
+    }
+
+    /// The one exception to byte-for-byte: PostgreSQL text cannot hold NUL, and
+    /// a network name is anybody's to choose. Without the replacement, an SSID
+    /// containing one would make the whole sighting fail to record, and the
+    /// device that sent it would never appear at all.
+    #[test]
+    fn a_nul_byte_in_an_ssid_is_replaced_rather_than_losing_the_sighting() {
+        let s = store();
+        let now = Utc::now();
+        let up = probe("b2:00:00:00:00:01", "Home\0Net", now);
+        let key = up.key.as_string();
+        s.record_sighting(&up).expect("a NUL in a network name must not stop the sighting");
+
+        assert!(s.get_device(&key).unwrap().is_some(), "the device was recorded");
+        let probes = s.probe_ssids_since(now - Duration::hours(1), 10).unwrap();
+        assert_eq!(probes[0].ssids[0].ssid, "Home\u{FFFD}Net");
+    }
+
+    // ----------------------------------------------------- device flags
 
     /// All three flags are independently optional. A `None` must leave the
     /// column alone rather than clearing it, or setting one flag would silently
