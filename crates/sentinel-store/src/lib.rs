@@ -12,12 +12,14 @@
 //!
 //! Split by concern: [`devices`](crate::devices) (sightings and the device
 //! table), [`people`](crate::people) (persons, enrolment, presence, ground
-//! truth), [`alerts`](crate::alerts), [`stats`](crate::stats) (research
-//! queries) and [`schema`](crate::schema) (migrations).
+//! truth), [`alerts`](crate::alerts), [`privacy`](crate::privacy) (retention),
+//! [`stats`](crate::stats) (research queries) and [`schema`](crate::schema)
+//! (migrations).
 
 mod alerts;
 mod devices;
 mod people;
+mod privacy;
 mod schema;
 mod stats;
 
@@ -35,6 +37,7 @@ use tracing::{info, warn};
 pub use alerts::AlertRow;
 pub use devices::{radio_from_str, DeviceRow, DeviceUpsert, ProbeAddress, ProbeSsid};
 pub use people::{PersonDevice, PersonRow, PresenceEventRow};
+pub use privacy::{Pruned, PRUNED_DETAIL};
 pub use stats::RotationStat;
 
 /// Where `cargo test` finds its database when `SENTINEL_TEST_DATABASE_URL` is

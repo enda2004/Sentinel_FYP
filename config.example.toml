@@ -50,3 +50,23 @@ filter_duplicates = false
 # switched back on, and again after each further silence this long. 0 turns
 # this off.
 scan_silence_secs = 60
+
+[privacy]
+
+# Retention windows, in days. Each must be at least 1: 0 does not mean "no
+# limit". An enrolled device's record and the ground-truth log have no window,
+# and are kept until deleted.
+#
+# Storage limitation, GDPR Art. 5(1)(e): the more identifying the data, the
+# shorter it is to be kept. Raw sightings, and the history of which addresses
+# each device used:
+retain_observations_days = 30
+# The presence timeline and alerts:
+retain_events_days = 180
+
+# Probed-for network names. Shorter than the sightings window on purpose. A
+# device's preferred-network list names places its owner has been, survives MAC
+# randomisation completely, and can be geolocated against a public database such
+# as WiGLE without ever touching the device - so it is the most identifying
+# thing this system records. It cannot be longer than the sightings window.
+retain_probe_ssids_days = 7

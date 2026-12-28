@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     pub wifi: WifiConfig,
     pub ble: BleConfig,
+    pub privacy: PrivacyConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +84,35 @@ impl Default for BleConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacyConfig {
+    /// Retention window, in days, for raw sightings and address history
+    /// (`address_rotations`). Storage limitation, GDPR Art. 5(1)(e).
+    pub retain_observations_days: i64,
+    /// Retention window, in days, for presence history and alerts.
+    pub retain_events_days: i64,
+    /// Retention window, in days, for probed-for network names (`probe_ssids`).
+    ///
+    /// Deliberately shorter than `retain_observations_days`. A device's
+    /// preferred-network list names places its owner has been, is unaffected by
+    /// MAC randomisation, and can be geolocated against a public database such
+    /// as WiGLE without touching the device - so it is the most identifying
+    /// thing captured here and proportionality says it should not be kept as
+    /// long as an RSSI reading.
+    pub retain_probe_ssids_days: i64,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            retain_observations_days: 30,
+            retain_events_days: 180,
+            retain_probe_ssids_days: 7,
+        }
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path)
@@ -98,6 +128,22 @@ impl Config {
             anyhow::ensure!(!self.wifi.interface.is_empty(), "wifi.interface is required");
             anyhow::ensure!(!self.wifi.channels.is_empty(), "wifi.channels must not be empty");
         }
+        for (name, days) in [
+            ("retain_observations_days", self.privacy.retain_observations_days),
+            ("retain_events_days", self.privacy.retain_events_days),
+            ("retain_probe_ssids_days", self.privacy.retain_probe_ssids_days),
+        ] {
+            anyhow::ensure!(
+                (1..=36_500).contains(&days),
+                "privacy.{name} must be between 1 and 36500 days"
+            );
+        }
+        // A person's network names are found through their address history, so
+        // names that outlived it would be missed when the person is to be erased.
+        anyhow::ensure!(
+            self.privacy.retain_probe_ssids_days <= self.privacy.retain_observations_days,
+            "privacy.retain_probe_ssids_days must not be longer than retain_observations_days"
+        );
         Ok(())
     }
 }
@@ -124,6 +170,25 @@ mod tests {
         Config::default()
             .validate()
             .expect("the defaults must pass their own validator");
+    }
+
+    /// Zero does not switch a limit off. Taken as "no limit" by whoever wrote it,
+    /// it would delete nearly everything.
+    #[test]
+    fn retention_limits_must_be_at_least_a_day() {
+        for bad in [0, -1, 36_501, i64::MAX] {
+            assert!(broken(|c| c.privacy.retain_observations_days = bad).contains("retain_observations_days"));
+            assert!(broken(|c| c.privacy.retain_events_days = bad).contains("retain_events_days"));
+            assert!(broken(|c| c.privacy.retain_probe_ssids_days = bad).contains("retain_probe_ssids_days"));
+        }
+    }
+
+    #[test]
+    fn network_names_must_not_outlive_the_address_history() {
+        assert!(broken(|c| c.privacy.retain_probe_ssids_days = 31).contains("must not be longer"));
+        let mut cfg = Config::default();
+        cfg.privacy.retain_probe_ssids_days = 30;
+        cfg.validate().expect("the same length is fine");
     }
 
     /// With an empty channel list there is nothing to hop between, and the
