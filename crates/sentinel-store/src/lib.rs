@@ -11,8 +11,8 @@
 //! that to the tests.
 //!
 //! Split by concern: [`devices`](crate::devices) (sightings and the device
-//! table), [`people`](crate::people) (persons and enrolment) and
-//! [`schema`](crate::schema) (migrations).
+//! table), [`people`](crate::people) (persons, enrolment, presence, ground
+//! truth) and [`schema`](crate::schema) (migrations).
 
 mod devices;
 mod people;
@@ -30,7 +30,7 @@ use postgres::{Client, NoTls};
 use tracing::{info, warn};
 
 pub use devices::{radio_from_str, DeviceRow, DeviceUpsert, ProbeAddress, ProbeSsid};
-pub use people::{PersonDevice, PersonRow};
+pub use people::{PersonDevice, PersonRow, PresenceEventRow};
 
 /// Where `cargo test` finds its database when `SENTINEL_TEST_DATABASE_URL` is
 /// not set: the `test-db` service in `docker-compose.yml` (`--profile test`).
