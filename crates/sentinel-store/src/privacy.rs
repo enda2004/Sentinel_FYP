@@ -4,6 +4,7 @@ use anyhow::Result;
 use chrono::{Duration, Utc};
 use sentinel_core::fingerprint::{Evidence, WifiFrame};
 
+use crate::devices::ROTATING_ADDRESS;
 use crate::Store;
 
 /// What `prune` deleted. Devices last heard before the sightings' window go too,
@@ -184,8 +185,10 @@ impl Store {
             //
             // * **Signature-keyed** (`:sig:`) - the fingerprint passed the
             //   entropy threshold and stands in for the device across
-            //   rotations, so every address under it in `address_rotations` is
-            //   this device. Bridge through the signature.
+            //   rotations, so every *rotating* address under it in
+            //   `address_rotations` is this device. Bridge through the
+            //   signature. A fixed address under it is another device with the
+            //   same fingerprint, keyed on that address, and is left alone.
             //
             // * **Address-keyed** (`:mac:`) - the identity *is* the address,
             //   because it does not rotate or because the fingerprint was too
@@ -195,16 +198,19 @@ impl Store {
             //   hashes to the *same* signature, and erasing one person would
             //   delete the network names and address history of everybody
             //   else's. Use the device's own address and nothing else.
-            const THEIR_ROTATIONS: &str = "
+            let their_rotations = format!(
+                "
                 SELECT ar.signature, ar.radio, ar.address
                   FROM address_rotations ar JOIN devices d ON d.radio = ar.radio
                  WHERE d.key = ANY($1)
-                   AND ((strpos(d.key, ':sig:') > 0 AND ar.signature = d.signature)
-                     OR (strpos(d.key, ':sig:') = 0 AND ar.address = d.address))";
+                   AND ((strpos(d.key, ':sig:') > 0 AND ar.signature = d.signature
+                         AND {ROTATING_ADDRESS})
+                     OR (strpos(d.key, ':sig:') = 0 AND ar.address = d.address))"
+            );
             tx.execute(
                 &format!(
                     "DELETE FROM probe_ssids WHERE address IN (
-                        SELECT address FROM ({THEIR_ROTATIONS}) r
+                        SELECT address FROM ({their_rotations}) r
                         UNION
                         SELECT d.address FROM devices d
                          WHERE d.key = ANY($1) AND d.address IS NOT NULL
@@ -215,7 +221,7 @@ impl Store {
             let addresses = tx.execute(
                 &format!(
                     "DELETE FROM address_rotations
-                      WHERE (signature, radio, address) IN ({THEIR_ROTATIONS})"
+                      WHERE (signature, radio, address) IN ({their_rotations})"
                 ),
                 &[&own],
             )?;
@@ -504,6 +510,39 @@ mod tests {
             })
             .unwrap();
         assert_eq!(left, [theirs]);
+    }
+
+    /// The same fingerprint on two devices: the erased person's, which rotates
+    /// its address, and somebody else's, which probes from its fixed one. The
+    /// second is keyed on its address, so it is a different device, and its
+    /// history and network names have to survive.
+    #[test]
+    fn erasing_a_rotating_device_keeps_a_fixed_address_with_the_same_fingerprint() {
+        let s = store();
+        let now = Utc::now();
+        let theirs = "b8:27:eb:00:00:02";
+
+        let up = probe("b2:00:00:00:00:01", "SharedNet", now);
+        let mine = up.key.as_string();
+        let signature = up.signature;
+        s.record_sighting(&up).unwrap();
+        s.record_sighting(&probe("b2:00:00:00:00:02", "SharedNet", now)).unwrap();
+        let up = probe(theirs, "SharedNet", now);
+        assert_eq!(up.signature, signature, "precondition: one fingerprint, two devices");
+        assert_ne!(up.key.as_string(), mine);
+        s.record_sighting(&up).unwrap();
+
+        let pid = s.create_person("Subject A", true).unwrap();
+        s.link_device(pid, &mine, 1.0).unwrap();
+        let e = s.erase_person(pid).unwrap().unwrap();
+        assert_eq!((e.devices_erased, e.addresses_erased), (1, 2), "both of its own, no more");
+
+        let names = s.probe_ssids_since(now - Duration::hours(1), 100).unwrap();
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].address, theirs);
+        let history = s.rotation_stats(now - Duration::hours(1)).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!((history[0].addresses, history[0].mac_kind.as_str()), (1, "universal"));
     }
 
     #[test]

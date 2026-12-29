@@ -110,6 +110,16 @@ pub fn radio_from_str(s: &str) -> Radio {
     }
 }
 
+/// SQL condition on `address_rotations ar`: the address is of a kind that
+/// rotates.
+///
+/// Every sighting is recorded there under its fingerprint, including those of
+/// devices with a fixed address, which `derive_key` always keys on that address.
+/// Such a device can have the same fingerprint as a signature-keyed one, so a
+/// signature alone does not say that an address belongs to the signature-keyed
+/// device. These are the kinds `MacKind::is_stable_identifier` is true for.
+pub(crate) const ROTATING_ADDRESS: &str = "ar.mac_kind NOT IN ('universal', 'ble_static_random')";
+
 /// How many distinct addresses this device has been seen using.
 ///
 /// Only meaningful for a **signature-keyed** device, where the fingerprint is
@@ -121,17 +131,23 @@ pub fn radio_from_str(s: &str) -> Radio {
 /// one. Counting rotations through it would credit each of them with
 /// every address on the network. Such a device has exactly one address: its
 /// own.
-pub(crate) const ADDRESS_COUNT: &str = "
+pub(crate) fn address_count() -> String {
+    format!(
+        "
        CASE WHEN strpos(d.key, ':sig:') > 0
             THEN (SELECT COUNT(*) FROM address_rotations ar
-                   WHERE ar.signature = d.signature AND ar.radio = d.radio)
-            ELSE 1 END";
+                   WHERE ar.signature = d.signature AND ar.radio = d.radio
+                     AND {ROTATING_ADDRESS})
+            ELSE 1 END"
+    )
+}
 
 fn device_select() -> String {
+    let address_count = address_count();
     format!(
         "SELECT d.key, d.radio, d.address, d.mac_kind, d.signature, d.label, d.vendor, d.summary,
                 d.evidence, d.first_seen, d.last_seen, d.sightings, d.last_rssi, d.best_rssi,
-                d.ambient, d.infrastructure, d.ignored, pd.person_id, p.name, {ADDRESS_COUNT},
+                d.ambient, d.infrastructure, d.ignored, pd.person_id, p.name, {address_count},
                 d.model
          FROM devices d
          LEFT JOIN person_devices pd ON pd.device_key = d.key
@@ -1062,5 +1078,32 @@ mod tests {
             2,
             "a fingerprint identity still reports what it rotated through"
         );
+
+        // Nor is it credited with the address of a device that has the same
+        // fingerprint but a fixed address.
+        let fixed = "b8:27:eb:00:00:09";
+        let mut up = upsert(DeviceKey::Address(Radio::Wifi, fixed.parse().unwrap()), now, -50);
+        up.address = fixed.into();
+        up.mac_kind = MacKind::Universal;
+        s.record_sighting(&up).unwrap();
+        assert_eq!(s.get_device(&sig.as_string()).unwrap().unwrap().address_count, 2);
+    }
+
+    /// `ROTATING_ADDRESS` spells out in SQL what `is_stable_identifier` decides
+    /// in Rust, so the two have to agree on every kind of address.
+    #[test]
+    fn the_sql_for_rotating_addresses_matches_the_address_kinds() {
+        let s = store();
+        for kind in [
+            MacKind::Universal,
+            MacKind::RandomWifi,
+            MacKind::BleStaticRandom,
+            MacKind::BleResolvablePrivate,
+            MacKind::BleNonResolvable,
+        ] {
+            let sql = format!("SELECT {ROTATING_ADDRESS} FROM (SELECT $1::TEXT AS mac_kind) ar");
+            let rotates: bool = s.db(|c| Ok(c.query_one(&sql, &[&kind.as_str()])?.get(0))).unwrap();
+            assert_eq!(rotates, !kind.is_stable_identifier(), "{kind:?}");
+        }
     }
 }

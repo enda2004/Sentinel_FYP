@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use postgres::Row;
 use serde::{Deserialize, Serialize};
 
-use crate::devices::ADDRESS_COUNT;
+use crate::devices::address_count;
 use crate::{pg_text, Store};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,9 +86,10 @@ impl Store {
     }
 
     pub fn list_persons(&self) -> Result<Vec<PersonRow>> {
+        let address_count = address_count();
         let links_sql = format!(
             "SELECT pd.person_id, pd.device_key, pd.weight, d.label, d.summary, d.radio,
-                    d.last_seen, d.address, d.mac_kind, {ADDRESS_COUNT}
+                    d.last_seen, d.address, d.mac_kind, {address_count}
              FROM person_devices pd JOIN devices d ON d.key = pd.device_key"
         );
         self.db(|c| {
