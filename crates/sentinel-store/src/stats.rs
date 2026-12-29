@@ -17,6 +17,8 @@ pub struct RotationStat {
     pub mac_kind: String,
     pub addresses: i64,
     pub first_seen: DateTime<Utc>,
+    /// When the newest address was first heard: the last change of address.
+    pub last_change: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
     pub sightings: i64,
 }
@@ -24,11 +26,15 @@ pub struct RotationStat {
 impl RotationStat {
     /// Mean interval between address changes. Only meaningful once a handful of
     /// rotations have been observed.
+    ///
+    /// Measured from the first address appearing to the newest one appearing.
+    /// The time spent on the newest address is left out, because the change that
+    /// ends it has not been seen.
     pub fn mean_rotation_secs(&self) -> Option<f64> {
         if self.addresses < 2 {
             return None;
         }
-        let span = (self.last_seen - self.first_seen).num_seconds() as f64;
+        let span = (self.last_change - self.first_seen).num_seconds() as f64;
         Some(span / (self.addresses - 1) as f64)
     }
 }
@@ -45,7 +51,8 @@ impl Store {
             Ok(c.query(
                 // SUM over BIGINT is NUMERIC in PostgreSQL; cast back.
                 "SELECT signature, radio, mac_kind, COUNT(*) AS addresses,
-                        MIN(first_seen), MAX(last_seen), SUM(sightings)::BIGINT
+                        MIN(first_seen), MAX(first_seen), MAX(last_seen),
+                        SUM(sightings)::BIGINT
                  FROM address_rotations
                  WHERE last_seen >= $1
                  GROUP BY signature, radio, mac_kind
@@ -60,8 +67,9 @@ impl Store {
                 mac_kind: r.get(2),
                 addresses: r.get(3),
                 first_seen: r.get(4),
-                last_seen: r.get(5),
-                sightings: r.get(6),
+                last_change: r.get(5),
+                last_seen: r.get(6),
+                sightings: r.get(7),
             })
             .collect())
         })
@@ -169,6 +177,27 @@ mod tests {
         let stats = s.rotation_stats(t0 - Duration::hours(1)).unwrap();
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].addresses, 3);
+        let mean = stats[0].mean_rotation_secs().unwrap();
+        assert!((mean - 900.0).abs() < 1.0, "expected ~15 min rotation, got {mean}");
+    }
+
+    /// Each address is heard for its whole 15 minutes, as a real device is, not
+    /// once. The time on the newest address must not count towards the mean.
+    #[test]
+    fn mean_rotation_leaves_out_the_time_on_the_newest_address() {
+        let s = store();
+        let key = DeviceKey::Signature(Radio::Wifi, 0x1234);
+        let t0 = Utc::now();
+        for (i, addr) in ["b2:00:00:00:00:01", "b2:00:00:00:00:02"].iter().enumerate() {
+            for minute in [0, 7, 14] {
+                let ts = t0 + Duration::minutes(15 * i as i64 + minute);
+                let mut up = upsert(key.clone(), ts, -55);
+                up.address = addr.to_string();
+                s.record_sighting(&up).unwrap();
+            }
+        }
+        let stats = s.rotation_stats(t0 - Duration::hours(1)).unwrap();
+        assert_eq!((stats[0].addresses, stats[0].sightings), (2, 6));
         let mean = stats[0].mean_rotation_secs().unwrap();
         assert!((mean - 900.0).abs() < 1.0, "expected ~15 min rotation, got {mean}");
     }
