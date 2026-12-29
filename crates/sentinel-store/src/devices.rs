@@ -39,7 +39,8 @@ pub struct DeviceRow {
     pub person_id: Option<i64>,
     #[serde(default)]
     pub person_name: Option<String>,
-    /// Number of distinct addresses seen under this device's fingerprint.
+    /// How many distinct addresses this device has been seen using. Always 1
+    /// for a device keyed on its address.
     #[serde(default)]
     pub address_count: i64,
 }
@@ -117,7 +118,8 @@ pub fn radio_from_str(s: &str) -> Radio {
 /// devices with a fixed address, which `derive_key` always keys on that address.
 /// Such a device can have the same fingerprint as a signature-keyed one, so a
 /// signature alone does not say that an address belongs to the signature-keyed
-/// device. These are the kinds `MacKind::is_stable_identifier` is true for.
+/// device. The kinds left out are those `MacKind::is_stable_identifier` is true
+/// for.
 pub(crate) const ROTATING_ADDRESS: &str = "ar.mac_kind NOT IN ('universal', 'ble_static_random')";
 
 /// How many distinct addresses this device has been seen using.
@@ -703,9 +705,10 @@ mod tests {
         s.record_sighting(&u).unwrap();
 
         // Randomised, but with first three bytes that DO resolve in the table.
+        assert!(sentinel_core::oui::oui_vendor(&[0x02, 0x07, 0x01]).is_some());
         let random = DeviceKey::Signature(Radio::Wifi, 0x9999);
         let mut r = upsert(random.clone(), t0, -50);
-        r.address = "ba:27:eb:01:02:03".into();
+        r.address = "02:07:01:01:02:03".into();
         r.mac_kind = MacKind::RandomWifi;
         s.record_sighting(&r).unwrap();
 

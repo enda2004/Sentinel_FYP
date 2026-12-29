@@ -17,7 +17,8 @@ pub struct RotationStat {
     pub mac_kind: String,
     pub addresses: i64,
     pub first_seen: DateTime<Utc>,
-    /// When the newest address was first heard: the last change of address.
+    /// When the newest address was first heard. A return to an older address
+    /// does not move it.
     pub last_change: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
     pub sightings: i64,

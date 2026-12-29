@@ -32,8 +32,8 @@ pub struct PersonDevice {
     /// `mac_kind` and `address_count` for whether it can be relied on.
     pub address: Option<String>,
     pub mac_kind: String,
-    /// How many distinct addresses have been seen under this device's
-    /// fingerprint, so a person can see how much is linked to them.
+    /// How many distinct addresses this device has been seen using. Always 1
+    /// for a device keyed on its address.
     pub address_count: i64,
 }
 

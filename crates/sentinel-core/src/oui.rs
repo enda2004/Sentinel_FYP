@@ -17,12 +17,14 @@
 //!
 //! # Why most devices have no vendor, and why that is the result
 //!
-//! A randomised MAC sets the locally-administered bit and fills the remaining
-//! bytes with random data. Those bytes are not an OUI. Looking them up returns
-//! either nothing or - far worse - a real vendor that has nothing to do with
-//! the device, because random bytes land inside an assigned range often enough
-//! to matter. So [`vendor_for`] takes the [`MacKind`] and returns `None` for
-//! anything randomised, without consulting the table at all.
+//! The first bytes of a randomised address are random data, not an OUI.
+//! Looking them up nearly always returns nothing, and occasionally something
+//! far worse: a real vendor that has nothing to do with the device. On Wi-Fi a
+//! randomised address sets the locally-administered bit, which only a few old
+//! assignments have. A random Bluetooth address is marked differently and can
+//! match an ordinary assignment, a few times in a thousand at most. So
+//! [`vendor_for`] takes the [`MacKind`] and returns `None` for anything
+//! randomised, without consulting the table at all.
 //!
 //! Most phones randomise, so most will get no vendor. **That is expected, not
 //! a shortfall in the implementation:** address-based identification is
@@ -148,12 +150,14 @@ mod tests {
             assert_eq!(vendor_for(&mac("b2:11:22:33:44:55"), kind), None, "{kind:?}");
         }
 
-        // Locally-administered variant of a *real* Apple OUI. The bytes resolve
-        // if you ask the table directly; the address must still yield nothing.
-        let looks_like_apple = mac("f2:18:98:11:22:33");
-        assert!(looks_like_apple.is_locally_administered());
+        // A few old assignments have the locally-administered bit set, so a
+        // randomised address can start with one. The bytes resolve if you ask
+        // the table directly; the address must still yield nothing.
+        assert!(oui_vendor(&[0x02, 0x07, 0x01]).is_some());
+        let looks_assigned = mac("02:07:01:11:22:33");
+        assert!(looks_assigned.is_locally_administered());
         assert_eq!(
-            vendor_for(&looks_like_apple, MacKind::RandomWifi),
+            vendor_for(&looks_assigned, MacKind::RandomWifi),
             None,
             "a randomised address must not be resolved even by accident"
         );
